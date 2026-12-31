@@ -285,14 +285,16 @@ bool PlannerZmq::lookupInOdom(const std::string& frame,
 
 void PlannerZmq::handleGoal(const zmq::message_t& payload) {
   volasim_msgs::Goal msg;
-  if (!msg.ParseFromArray(payload.data(), static_cast<int>(payload.size())) ||
-      msg.seq() == last_goal_seq_) {
+  if (!msg.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) {
     return;
   }
-  last_goal_seq_ = msg.seq();
-
   Eigen::Vector3d goal(msg.position().x(), msg.position().y(),
                        msg.position().z());
+  if (last_goal_ && *last_goal_ == goal) {
+    return;
+  }
+  last_goal_ = goal;
+
   // Keep the goal on the locked plane so the goal-reached check can fire.
   if (params_.lock_z) {
     goal.z() = params_.z_lock;
@@ -304,7 +306,7 @@ void PlannerZmq::handleGoal(const zmq::message_t& payload) {
   }
   goal_set_ = true;
   has_planned_ = false;
-  BLACKBOX_INFO << "goal " << msg.seq() << " set: " << goal.transpose();
+  BLACKBOX_INFO << "goal set: " << goal.transpose();
 }
 
 void PlannerZmq::planLoop() {

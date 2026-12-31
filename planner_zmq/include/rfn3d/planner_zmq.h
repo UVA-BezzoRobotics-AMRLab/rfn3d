@@ -4,6 +4,7 @@
 #include <atomic>
 #include <chrono>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -79,8 +80,9 @@ class PlannerZmq {
   std::mutex      goal_mtx_;
   std::atomic_bool goal_set_{false};
   // State thread only. The sim re-sends its current goal periodically, so a
-  // goal is acted on only when its seq changes.
-  std::uint64_t last_goal_seq_ = 0;
+  // goal is acted on only when its position differs from the last one, as
+  // sent: a re-send carries the same floats. The planner ignores yaw.
+  std::optional<Eigen::Vector3d> last_goal_;
 
   // Latest edge per child frame from /tf and /tf_static. A sensor's pose is
   // only meaningful composed up the whole chain (odom -> base_link -> sensor
