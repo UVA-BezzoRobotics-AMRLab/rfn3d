@@ -42,7 +42,7 @@ class PlannerZmq {
   void stateLoop();
   void cloudLoop();
   void planLoop();
-  void goalLoop();
+  void handleGoal(const zmq::message_t& payload);
 
   void publishTrajectory(const std::vector<rfn_state_t>& traj);
   struct YawRef {
@@ -61,7 +61,8 @@ class PlannerZmq {
   zmq::context_t ctx_;
   zmq::socket_t  state_sub_;
   zmq::socket_t  cloud_sub_;
-  zmq::socket_t  goal_sub_;
+  // Connected to volasim's controller, which tracks it, and to the sim's viz
+  // socket, which draws it.
   blackbox::Publisher traj_pub_;
 
   Eigen::Vector3d    odom_{Eigen::Vector3d::Zero()};
@@ -77,6 +78,9 @@ class PlannerZmq {
   Eigen::Vector3d goal_{Eigen::Vector3d::Zero()};
   std::mutex      goal_mtx_;
   std::atomic_bool goal_set_{false};
+  // State thread only. The sim re-sends its current goal periodically, so a
+  // goal is acted on only when its seq changes.
+  std::uint64_t last_goal_seq_ = 0;
 
   // Latest edge per child frame from /tf and /tf_static. A sensor's pose is
   // only meaningful composed up the whole chain (odom -> base_link -> sensor
@@ -116,7 +120,6 @@ class PlannerZmq {
 
   std::thread state_thread_;
   std::thread cloud_thread_;
-  std::thread goal_thread_;
 };
 
 #endif

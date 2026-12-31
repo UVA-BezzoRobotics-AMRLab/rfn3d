@@ -2,6 +2,7 @@
 
 #include <volasim_msgs/DepthCamera.pb.h>
 #include <volasim_msgs/DroneState.pb.h>
+#include <volasim_msgs/Goal.pb.h>
 #include <volasim_msgs/Trajectory.pb.h>
 #include <volasim_msgs/Transform.pb.h>
 
@@ -12,6 +13,17 @@
 #include <string>
 
 namespace {
+
+// Where volasim's sockets are and what this planner uses on them, from the
+// Interfaces table in volasim's README. Every message is [topic][payload], and
+// volasim binds every socket, so this only connects.
+constexpr const char* kSimState   = "ipc:///tmp/volasim_state";    // drone/0/{state,tf,tf_static,goal}
+constexpr const char* kSimSensors = "ipc:///tmp/volasim_cloud";    // drone/0/<sensor>/depth
+constexpr const char* kSimViz     = "ipc:///tmp/volasim_viz";      // drone/0/trajectory, drawn by the sim
+constexpr const char* kController = "ipc:///tmp/volasim_control";  // drone/0/trajectory, for volasim-lee-control
+// The drone this planner flies.
+constexpr const char* kDronePrefix     = "drone/0/";
+constexpr const char* kTrajectoryTopic = "drone/0/trajectory";
 
 // gcopter's limits are penalties; good solutions overshoot v_max by up to ~4%.
 constexpr double kLimitSlack = 1.1;
@@ -78,8 +90,8 @@ PlannerZmq::PlannerZmq()
     : ctx_(1),
       state_sub_(ctx_, zmq::socket_type::sub),
       cloud_sub_(ctx_, zmq::socket_type::sub),
-      goal_sub_(ctx_, zmq::socket_type::sub),
-      traj_pub_(ctx_, "/rfn3d/cmd_trajectory", blackbox::Publisher::Framing::Payload) {
+      traj_pub_(ctx_, kTrajectoryTopic,
+                blackbox::Publisher::Framing::TopicAndPayload) {
   core_.set_params(params_);
   traj_dt_          = params_.traj_dt;
   max_dist_horizon_ = params_.max_dist_horizon;
@@ -106,26 +118,22 @@ PlannerZmq::~PlannerZmq() {
 }
 
 void PlannerZmq::run() {
-  state_sub_.connect("ipc:///tmp/volasim_state");
-  state_sub_.set(zmq::sockopt::subscribe, "");
+  // This drone's streams only: state, tf and goals on one socket, its depth
+  // sensors on the other.
+  state_sub_.connect(kSimState);
+  state_sub_.set(zmq::sockopt::subscribe, kDronePrefix);
   state_sub_.set(zmq::sockopt::rcvtimeo, 100);
 
-  cloud_sub_.connect("ipc:///tmp/volasim_cloud");
-  cloud_sub_.set(zmq::sockopt::subscribe, "");
+  cloud_sub_.connect(kSimSensors);
+  cloud_sub_.set(zmq::sockopt::subscribe, kDronePrefix);
   cloud_sub_.set(zmq::sockopt::rcvtimeo, 100);
 
-  goal_sub_.bind("ipc:///tmp/rfn3d_goal");
-  goal_sub_.bind("tcp://*:5561");
-  goal_sub_.set(zmq::sockopt::subscribe, "");
-  goal_sub_.set(zmq::sockopt::rcvtimeo, 100);
-
-  traj_pub_.bind("ipc:///tmp/volasim_traj");
-  traj_pub_.bind("tcp://*:5560");
+  traj_pub_.connect(kController);
+  traj_pub_.connect(kSimViz);
 
   running_ = true;
   state_thread_ = std::thread([this] { stateLoop(); });
   cloud_thread_ = std::thread([this] { cloudLoop(); });
-  goal_thread_  = std::thread([this] { goalLoop(); });
 
   planLoop();
 }
@@ -137,9 +145,6 @@ void PlannerZmq::stop() {
   }
   if (cloud_thread_.joinable()) {
     cloud_thread_.join();
-  }
-  if (goal_thread_.joinable()) {
-    goal_thread_.join();
   }
 }
 
@@ -180,6 +185,8 @@ void PlannerZmq::stateLoop() {
         odom_init_ = true;
         BLACKBOX_INFO << "odom received: " << odom_.transpose();
       }
+    } else if (ends_with(topic, "/goal")) {
+      handleGoal(data_frame);
     } else if (ends_with(topic, "/tf") || ends_with(topic, "/tf_static")) {
       volasim_msgs::TFMessage tf_msg;
       if (!tf_msg.ParseFromArray(data_frame.data(),
@@ -276,34 +283,28 @@ bool PlannerZmq::lookupInOdom(const std::string& frame,
   return false;
 }
 
-void PlannerZmq::goalLoop() {
-  while (running_.load()) {
-    zmq::message_t msg;
-    auto result = goal_sub_.recv(msg);
-    if (!result.has_value()) {
-      continue;
-    }
-
-    // Goal is a simple 3-double message (x, y, z).
-    if (msg.size() != 3 * sizeof(double)) {
-      continue;
-    }
-
-    const auto* data = static_cast<const double*>(msg.data());
-    Eigen::Vector3d goal(data[0], data[1], data[2]);
-    // Keep the goal on the locked plane so the goal-reached check can fire.
-    if (params_.lock_z) {
-      goal.z() = params_.z_lock;
-    }
-
-    {
-      std::lock_guard<std::mutex> lock(goal_mtx_);
-      goal_ = goal;
-    }
-    goal_set_ = true;
-    has_planned_ = false;
-    BLACKBOX_INFO << "goal set: " << goal.transpose();
+void PlannerZmq::handleGoal(const zmq::message_t& payload) {
+  volasim_msgs::Goal msg;
+  if (!msg.ParseFromArray(payload.data(), static_cast<int>(payload.size())) ||
+      msg.seq() == last_goal_seq_) {
+    return;
   }
+  last_goal_seq_ = msg.seq();
+
+  Eigen::Vector3d goal(msg.position().x(), msg.position().y(),
+                       msg.position().z());
+  // Keep the goal on the locked plane so the goal-reached check can fire.
+  if (params_.lock_z) {
+    goal.z() = params_.z_lock;
+  }
+
+  {
+    std::lock_guard<std::mutex> lock(goal_mtx_);
+    goal_ = goal;
+  }
+  goal_set_ = true;
+  has_planned_ = false;
+  BLACKBOX_INFO << "goal " << msg.seq() << " set: " << goal.transpose();
 }
 
 void PlannerZmq::planLoop() {
