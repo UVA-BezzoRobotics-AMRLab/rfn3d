@@ -193,8 +193,8 @@ else()
 
   FetchContent_Declare(
     volasim_msgs
-    GIT_REPOSITORY git@github.com:nocholasrift/volasim-msgs.git
-    GIT_TAG        main
+    GIT_REPOSITORY https://github.com/nocholasrift/volasim-msgs.git
+    GIT_TAG        edf0adab69a9d994c872e6156c8651267a28da8c
   )
   FetchContent_MakeAvailable(volasim_msgs)
 
